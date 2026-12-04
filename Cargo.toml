@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/IlleNilsson/xmip-core-library-mariadb"
-description = "The MariaDB client/server protocol, both halves: framing, the protocol-41 login and authentication switch, OK, ERR, EOF and text result sets, the native password, a client over TLS where asked, and the far end a test serves."
+description = "The MariaDB client/server protocol, both halves: framing, the protocol-41 login and authentication switch, the seams a login plugin's answers and checks come through, OK, ERR, EOF and text result sets, a client over TLS where asked, and the far end a test serves."
 publish.workspace = true
 
 [lib]
@@ -12,8 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # The estate's encoding primitives: the byte cursor and writer the fields
-# are read and written over, SHA-1 for the native password, the random
-# nonce a far end greets with, and the constant-time comparison.
+# are read and written over, and the random nonce a far end greets with.
 codec = { workspace = true }
 # The connection opened inside one deadline (`net::connect`), the ceiling a
 # payload's packets are joined under (`net::MAX_BODY`), and the error a
@@ -25,6 +24,13 @@ sql = { workspace = true }
 # The estate's TLS, which a login is upgraded to in place after the
 # client's SSL request (ADR-0033).
 tls = { workspace = true }
+
+[features]
+# The test plugins and the one account a test far end admits (fixture.rs),
+# for this crate's tests and those of the crates a far end of it serves.
+# Asked for from their dev-dependencies, so it reaches a test and never a
+# production build (ADR-0044).
+test-support = []
 
 [dev-dependencies]
 # A self-signed certificate for the guarded login's test, as the TLS

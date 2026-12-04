@@ -24,12 +24,15 @@
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 
-use crate::native_password::NATIVE_PASSWORD;
 use crate::wire::{MariaDb, MariaDbWrite};
 use crate::{Result, protocol_error};
 
 /// The version byte a greeting opens with.
 pub const PROTOCOL_VERSION: u8 = 10;
+/// The plugin a greeting or response that names none is in, by the
+/// protocol's rule: a name the framing reads, its answers computed in the
+/// mechanism's own module.
+pub const DEFAULT_PLUGIN: &str = "mysql_native_password";
 /// A nonce is twenty bytes: eight in the greeting's first part, twelve in
 /// its second.
 pub const NONCE_LENGTH: usize = 20;
@@ -134,7 +137,7 @@ pub fn decode_handshake(payload: &[u8]) -> Result<HandshakeV10> {
     let plugin = if capabilities & CLIENT_PLUGIN_AUTH != 0 {
         cursor.cstring()?
     } else {
-        NATIVE_PASSWORD.to_string()
+        DEFAULT_PLUGIN.to_string()
     };
     Ok(HandshakeV10 {
         server_version,
@@ -217,7 +220,7 @@ pub fn decode_response(payload: &[u8]) -> Result<HandshakeResponse41> {
     let plugin = if capabilities & CLIENT_PLUGIN_AUTH != 0 {
         cursor.cstring()?
     } else {
-        NATIVE_PASSWORD.to_string()
+        DEFAULT_PLUGIN.to_string()
     };
     Ok(HandshakeResponse41 {
         capabilities,
@@ -256,7 +259,6 @@ pub fn decode_auth_switch(payload: &[u8]) -> Result<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_password::scramble;
 
     #[test]
     fn the_greeting_and_the_response_round_trip() {
@@ -266,7 +268,7 @@ mod tests {
             nonce: (b'a'..=b't').collect(),
             capabilities: CAPABILITIES | CLIENT_SSL,
             status: 0x0202,
-            plugin: NATIVE_PASSWORD.into(),
+            plugin: DEFAULT_PLUGIN.into(),
         };
         let bytes = encode_handshake(&greeting);
         assert_eq!(bytes[0], PROTOCOL_VERSION);
@@ -277,9 +279,9 @@ mod tests {
         let response = HandshakeResponse41 {
             capabilities: CAPABILITIES,
             user: "xmip".into(),
-            auth_response: scramble("secret", &greeting.nonce),
+            auth_response: (1..=20).collect(),
             database: "orders".into(),
-            plugin: NATIVE_PASSWORD.into(),
+            plugin: DEFAULT_PLUGIN.into(),
         };
         let bytes = encode_response(&response);
         assert_eq!(decode_response(&bytes).expect("response"), response);
@@ -290,7 +292,7 @@ mod tests {
         let no_database = HandshakeResponse41 {
             capabilities: CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION,
             database: String::new(),
-            plugin: NATIVE_PASSWORD.into(),
+            plugin: DEFAULT_PLUGIN.into(),
             ..response
         };
         let bytes = encode_response(&no_database);

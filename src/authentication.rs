@@ -1,122 +1,168 @@
 //! A login plugin, as each end sees it.
 //!
-//! The exchange is the protocol's and the answers are the plugin's. A
-//! client answers the greeting's nonce with its plugin's [`first`] answer,
-//! inside the response; where the server names another plugin it switches
-//! to it with a fresh nonce and is answered again; and where the plugin
-//! asks for more — a packet opening `0x01` — the client's plugin is shown
-//! what it asked ([`Step`]) and says what goes back, if anything. A far end
-//! checks the first answer with its [`Verification`], which may ask the
-//! client for more through the [`Conversation`] it is handed.
-//!
-//! [`first`]: Authentication::first
+//! The exchange is the protocol's and the answers are the plugin's, which
+//! this library computes none of: a plugin is a mechanism, in its own
+//! module (the owner, 2026-12-04: *Each authentication should be in its
+//! module aka repo*), and reaches a client through [`Authentication`] and a
+//! far end through [`Verification`], handed in. A client begins a login in
+//! the plugin the greeting names, where it speaks it, and its [`Answering`]
+//! answers the greeting's nonce inside the response; where the server names
+//! another plugin it begins again in that one, answering the fresh nonce;
+//! and where the plugin asks for more — a packet opening `0x01` — the
+//! answering is shown what it asked and says what goes back, if anything.
+//! A far end greets in the plugin its [`Verification`] offers first and
+//! switches a client that answered in one it does not offer; its
+//! [`Checking`] then says, for each thing the client sends, whether more is
+//! asked, the client admitted or refused.
 
-use std::io::{Read, Write};
-
-use crate::wire::{frame, read_packet};
-use crate::{Result, classify, protocol_error};
+use crate::handshake::DEFAULT_PLUGIN;
+use crate::{Result, protocol_error};
 
 /// Opens a packet a plugin sends after the first answer.
 pub const AUTH_MORE_DATA: u8 = 0x01;
 
-/// What the server asked a plugin for after its first answer.
-#[derive(Clone, Copy, Debug)]
-pub struct Step<'a> {
-    /// The password the login is for.
-    pub password: &'a str,
-    /// The nonce the first answer was made with.
-    pub nonce: &'a [u8],
-    /// What the server sent, its `0x01` taken off.
-    pub data: &'a [u8],
-    /// Whether the connection is under TLS, where a password may be sent
-    /// as it is.
-    pub guarded: bool,
+/// One login in one plugin, the client's end: what goes back for each
+/// thing the server says, holding the secret it proves until the login is
+/// over.
+pub trait Answering: Send {
+    /// What goes back for `said`: the nonce first, from the greeting or a
+    /// switch, then what each packet the plugin asks with carries, its
+    /// `0x01` taken off; `None` where the plugin waits for the server's
+    /// verdict.
+    ///
+    /// # Errors
+    /// Where the server asked for what the plugin does not give, in words
+    /// that never say the secret.
+    fn answer(&mut self, said: &[u8]) -> Result<Option<Vec<u8>>>;
 }
 
-/// A login plugin, the client's end.
+/// The plugins a client logs in with, the client's end: the plugins the
+/// identity it presents is presented by, linked by the build.
 pub trait Authentication: Sync {
-    /// The plugin's name on the wire.
-    fn plugin(&self) -> &'static str;
+    /// The plugins' names, the one it prefers first: what a server that
+    /// greets in another is answered in.
+    fn plugins(&self) -> Vec<&str>;
 
-    /// The answer to `nonce` for `password`, sent in the response or after
-    /// a switch.
+    /// One login in `plugin` on a connection TLS guards where `guarded`, or
+    /// `None` where it does not speak `plugin`.
     ///
     /// # Errors
-    /// Where the plugin cannot answer.
-    fn first(&self, password: &str, nonce: &[u8]) -> Result<Vec<u8>>;
+    /// Where the identity cannot be presented in `plugin`: its secret
+    /// cannot be read, or the plugin refuses the channel.
+    fn begin(&self, plugin: &str, guarded: bool) -> Option<Result<Box<dyn Answering>>>;
+}
 
-    /// What goes back for `step`, or `None` where the plugin waits for the
-    /// server's verdict. A plugin with one answer refuses anything more.
-    ///
-    /// # Errors
-    /// Where the server asked for what the plugin does not give.
-    fn more(&self, step: &Step<'_>) -> Result<Option<Vec<u8>>> {
-        let _ = step;
+/// One login in the plugin `named`, where `authentication` speaks it.
+///
+/// # Errors
+/// In words naming the plugins it speaks, where it does not speak `named`;
+/// and as [`Authentication::begin`].
+pub fn begun(
+    authentication: &dyn Authentication,
+    named: &str,
+    guarded: bool,
+) -> Result<Box<dyn Answering>> {
+    authentication.begin(named, guarded).unwrap_or_else(|| {
         Err(protocol_error(format!(
-            "the server asks for more than {} gives",
-            self.plugin()
+            "the server asks for {named}, and this client speaks {}",
+            authentication.plugins().join(", ")
         )))
+    })
+}
+
+/// A login presenting no secret: the protocol's empty answer in whatever
+/// plugin the server names, which is what a server expects of an account
+/// without a password, and nothing after it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSecret;
+
+impl Authentication for NoSecret {
+    fn plugins(&self) -> Vec<&str> {
+        vec![DEFAULT_PLUGIN]
+    }
+
+    fn begin(&self, _: &str, _: bool) -> Option<Result<Box<dyn Answering>>> {
+        Some(Ok(Box::new(Empty { answered: false })))
     }
 }
 
-/// A login plugin, the far end's: whether an answer proves the password.
+/// [`NoSecret`]'s one answer.
+struct Empty {
+    answered: bool,
+}
+
+impl Answering for Empty {
+    fn answer(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>> {
+        if std::mem::replace(&mut self.answered, true) {
+            return Err(protocol_error(
+                "the server asks for more than a login with no secret gives",
+            ));
+        }
+        Ok(Some(Vec::new()))
+    }
+}
+
+/// What a far end answers what a client's plugin sent.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// More is asked: these go back in a `0x01` packet, and the client
+    /// answers them.
+    More(Vec<u8>),
+    /// The client is admitted as `user`: `last` goes back in a `0x01`
+    /// packet first where it is not empty, then the OK.
+    Admitted {
+        /// Who the client proved to be.
+        user: String,
+        /// What the plugin sends last, empty where it sends nothing.
+        last: Vec<u8>,
+    },
+    /// The client is refused, saying why in words a log may keep.
+    Refused(String),
+}
+
+/// A verdict printed without its bytes, which may carry what the exchange
+/// proves with.
+impl std::fmt::Debug for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::More(bytes) => write!(f, "More({} bytes)", bytes.len()),
+            Self::Admitted { user, .. } => write!(f, "Admitted({user})"),
+            Self::Refused(why) => write!(f, "Refused({why})"),
+        }
+    }
+}
+
+/// One login in one plugin, the far end's end.
+pub trait Checking: Send {
+    /// What the far end answers `said`: the client's first answer, then
+    /// each packet it sends after.
+    fn check(&mut self, said: &[u8]) -> Checked;
+}
+
+/// The plugins a far end checks a login by, the far end's end: linked by
+/// the build, each claim passed through the inward chain every arrival
+/// passes.
 pub trait Verification: Sync {
-    /// The plugin's name on the wire, which the greeting offers.
-    fn plugin(&self) -> &'static str;
+    /// The plugins offered, the one a greeting names first.
+    fn plugins(&self) -> Vec<String>;
 
-    /// Whether `response`, the client's first answer to `nonce`, proves
-    /// `password`; `conversation` asks the client for more where the
-    /// plugin does.
-    ///
-    /// # Errors
-    /// Where the connection broke while asking.
-    fn verify(
+    /// One login in `plugin` for `user`, the client having been greeted or
+    /// switched with `nonce`, on a connection TLS guards where `guarded`;
+    /// `None` where `plugin` is not offered.
+    fn begin(
         &self,
-        conversation: &mut Conversation<'_>,
-        password: &str,
+        plugin: &str,
+        user: &str,
         nonce: &[u8],
-        response: &[u8],
-    ) -> Result<bool>;
+        guarded: bool,
+    ) -> Option<Box<dyn Checking>>;
 }
 
-/// The far end's side of a login in progress, handed to a
-/// [`Verification`] that asks the client for more.
-pub struct Conversation<'a> {
-    pub(crate) reader: &'a mut dyn Read,
-    pub(crate) writer: &'a mut dyn Write,
-    pub(crate) sequence: &'a mut u8,
-    pub(crate) guarded: bool,
-}
-
-impl Conversation<'_> {
-    /// Whether the client logs in under TLS.
-    #[must_use]
-    pub const fn guarded(&self) -> bool {
-        self.guarded
-    }
-
-    /// Send `data` to the client as the plugin's own packet, `0x01` first.
-    ///
-    /// # Errors
-    /// Where the connection broke.
-    pub fn more(&mut self, data: &[u8]) -> Result<()> {
-        let mut payload = Vec::with_capacity(data.len() + 1);
-        payload.push(AUTH_MORE_DATA);
-        payload.extend_from_slice(data);
-        self.writer
-            .write_all(&frame(self.sequence, &payload))
-            .and_then(|()| self.writer.flush())
-            .map_err(|e| classify("writing a login packet", &e))
-    }
-
-    /// The client's next packet.
-    ///
-    /// # Errors
-    /// Where the connection broke or the client closed.
-    pub fn read(&mut self) -> Result<Vec<u8>> {
-        let (seen, payload) = read_packet(&mut self.reader)?
-            .ok_or_else(|| protocol_error("the client closed inside the login"))?;
-        *self.sequence = seen.wrapping_add(1);
-        Ok(payload)
-    }
+/// `data` as the plugin's own packet, `0x01` first.
+#[must_use]
+pub fn more_data(data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(data.len() + 1);
+    payload.push(AUTH_MORE_DATA);
+    payload.extend_from_slice(data);
+    payload
 }

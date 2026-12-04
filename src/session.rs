@@ -2,30 +2,24 @@
 //! and what the System Tests drive.
 //!
 //! Not a database. One session does the login for one client — a greeting
-//! with a fresh nonce in the plugin its [`crate::Verification`] speaks, a switch
-//! to that plugin where the client answered in another, TLS where the far
-//! end was given a configuration and the client asks for it — and answers
-//! each query from a closure or from one fixed table: any SELECT gets the
-//! table's rows, an INSERT of one literal into one column is reported as
-//! an [`Insert`], anything else is completed with OK. Planning, storage
-//! and SQL are a database's.
+//! with a fresh nonce in the plugin its [`crate::Verification`] offers
+//! first, a switch to that plugin where the client answered in one not
+//! offered, TLS where the far end was given a configuration and the client
+//! asks for it (`session/login.rs`) — and answers each query from a closure
+//! or from one fixed table: any SELECT gets the table's rows, an INSERT of
+//! one literal into one column is reported as an [`Insert`], anything else
+//! is completed with OK. Planning, storage and SQL are a database's.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::net::SocketAddr;
 
 use sql::{Literal, MARIADB, Verb};
 
-use crate::authentication::Conversation;
-use crate::expecting::Expecting;
-use crate::handshake::{
-    CAPABILITIES, CLIENT_SSL, HandshakeV10, NONCE_LENGTH, decode_response, encode_auth_switch,
-    encode_handshake, is_ssl_request,
-};
 use crate::result::{Reply, encode_column, encode_column_count, encode_reply, encode_row};
 use crate::wire::{Command, decode_command, frame, read_packet};
-use crate::{Result, classify, guard_error, protocol_error};
+use crate::{Result, classify};
+
+mod login;
 
 /// What this far end says it is.
 pub const SERVER_VERSION: &str = "8.4.0-xmip";
@@ -83,112 +77,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// Log the client on `stream` in, admitting only what `expecting` says.
-    ///
-    /// # Errors
-    /// Where the client did not answer the greeting with a 4.1 response,
-    /// asked for TLS where none is offered, or gave another user or
-    /// password — which is told to the client as error 1045 before this
-    /// returns.
-    pub fn accept(stream: TcpStream, expecting: &Expecting<'_>) -> Result<Self> {
-        let peer = stream
-            .peer_addr()
-            .map_err(|e| classify("reading the peer's address", &e))?;
-        let writer = stream
-            .try_clone()
-            .map_err(|e| classify("cloning the connection", &e))?;
-        let socket = writer
-            .try_clone()
-            .map_err(|e| classify("cloning the connection", &e))?;
-        let mut session = Self {
-            reader: BufReader::new(Box::new(stream)),
-            writer: Box::new(writer),
-            peer,
-            guarded: false,
-            user: String::new(),
-            database: String::new(),
-            columns: Vec::new(),
-            rows: Vec::new(),
-            answering: None,
-        };
-        let offered = expecting.guard.as_ref().map_or(0, |_| CLIENT_SSL);
-        let mut nonce = fresh_nonce();
-        let greeting = HandshakeV10 {
-            server_version: SERVER_VERSION.to_string(),
-            connection_id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
-            nonce: nonce.clone(),
-            capabilities: CAPABILITIES | offered,
-            status: AUTOCOMMIT,
-            plugin: expecting.greeting().to_string(),
-        };
-        let mut sequence = 0;
-        session.write(&mut sequence, &encode_handshake(&greeting))?;
-        let mut payload = session.login_packet(&mut sequence)?;
-        if is_ssl_request(&payload) {
-            let config = expecting.guard.as_ref().ok_or_else(|| {
-                protocol_error("the client asks for TLS, and this far end offers none")
-            })?;
-            session.guard(socket, Arc::clone(config))?;
-            payload = session.login_packet(&mut sequence)?;
-        }
-        let response = decode_response(&payload)?;
-        session.user = response.user;
-        session.database = response.database;
-        let mut answer = response.auth_response;
-        let plugin = expecting.verification.plugin();
-        if response.plugin != plugin {
-            nonce = fresh_nonce();
-            session.write(&mut sequence, &encode_auth_switch(plugin, &nonce))?;
-            answer = session.login_packet(&mut sequence)?;
-        }
-        let proved = {
-            let mut conversation = Conversation {
-                reader: &mut session.reader,
-                writer: &mut *session.writer,
-                sequence: &mut sequence,
-                guarded: session.guarded,
-            };
-            expecting
-                .verification
-                .verify(&mut conversation, expecting.password, &nonce, &answer)?
-        };
-        if session.user != expecting.user || !proved {
-            let message = format!(
-                "Access denied for user '{}'@'{}' (using password: {})",
-                session.user,
-                peer.ip(),
-                if answer.is_empty() { "NO" } else { "YES" }
-            );
-            let reply = Reply::Err {
-                code: 1045,
-                state: "28000".to_string(),
-                message: message.clone(),
-            };
-            session.write(&mut sequence, &encode_reply(&reply))?;
-            return Err(protocol_error(message));
-        }
-        session.write(&mut sequence, &encode_reply(&ok(0)))?;
-        Ok(session)
-    }
-
-    /// The client's next packet inside the login.
-    fn login_packet(&mut self, sequence: &mut u8) -> Result<Vec<u8>> {
-        let (seen, payload) = read_packet(&mut self.reader)?
-            .ok_or_else(|| protocol_error("the client closed inside the login"))?;
-        *sequence = seen.wrapping_add(1);
-        Ok(payload)
-    }
-
-    /// The connection handed to TLS in place, after the SSL request.
-    fn guard(&mut self, socket: TcpStream, config: Arc<tls::ServerConfig>) -> Result<()> {
-        let guarded = tls::server(socket, config).map_err(|e| guard_error(&e))?;
-        let halves = tls::duplex::split(guarded).map_err(|e| guard_error(&e))?;
-        self.reader = BufReader::new(Box::new(halves.reading));
-        self.writer = Box::new(halves.writing);
-        self.guarded = true;
-        Ok(())
-    }
-
     /// The user the client logged in as.
     #[must_use]
     pub fn user(&self) -> &str {
@@ -359,19 +247,6 @@ impl Session {
     }
 }
 
-/// Ids handed out, one a connection.
-static CONNECTIONS: AtomicU32 = AtomicU32::new(1);
-
-/// Twenty printable random bytes: the challenge a password is answered
-/// against, each byte folded into `!`..`~` the way a server does so no NUL
-/// lands in a field a NUL ends.
-fn fresh_nonce() -> Vec<u8> {
-    codec::random::array::<NONCE_LENGTH>()
-        .iter()
-        .map(|byte| b'!' + byte % 94)
-        .collect()
-}
-
 const fn ok(affected_rows: u64) -> Reply {
     Reply::Ok {
         affected_rows,
@@ -390,57 +265,20 @@ const fn eof() -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
-    use crate::authentication::{Authentication, Step, Verification};
+    use crate::authentication::Authentication;
     use crate::client::{Client, Logon};
-    use crate::native_password::{NATIVE_PASSWORD, NativePassword};
+    use crate::expecting::Expecting;
+    use crate::fixture::{Account, CLEAR, ClearOnly, Speaking, TWICE};
 
     const TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
-    /// A plugin for the tests: the password as it is, then the password
-    /// with a `!` when the far end asks once more.
-    struct Twice;
-
-    impl Authentication for Twice {
-        fn plugin(&self) -> &'static str {
-            "xmip_test_twice"
-        }
-
-        fn first(&self, password: &str, _: &[u8]) -> Result<Vec<u8>> {
-            Ok(password.as_bytes().to_vec())
-        }
-
-        fn more(&self, step: &Step<'_>) -> Result<Option<Vec<u8>>> {
-            let again = format!("{}!", step.password).into_bytes();
-            Ok((step.data == b"once more").then_some(again))
-        }
-    }
-
-    impl Verification for Twice {
-        fn plugin(&self) -> &'static str {
-            "xmip_test_twice"
-        }
-
-        fn verify(
-            &self,
-            conversation: &mut Conversation<'_>,
-            password: &str,
-            _: &[u8],
-            response: &[u8],
-        ) -> Result<bool> {
-            if response != password.as_bytes() {
-                return Ok(false);
-            }
-            conversation.more(b"once more")?;
-            Ok(conversation.read()? == format!("{password}!").into_bytes())
-        }
-    }
-
-    /// A far end serving one client on a fresh port, `serving` doing the
-    /// rest; its address and what `serving` returned.
+    /// A far end serving one client on a fresh port, `serving` doing the rest;
+    /// its address and what `serving` returned.
     fn far_end<T: Send + 'static>(
         serving: impl FnOnce(TcpStream) -> T + Send + 'static,
     ) -> (String, std::thread::JoinHandle<T>) {
@@ -454,32 +292,24 @@ mod tests {
         (address, handle)
     }
 
-    fn logon<'a>(password: &'a str, plugins: &'a [&'a dyn Authentication]) -> Logon<'a> {
+    fn logon(authentication: &dyn Authentication) -> Logon<'_> {
         Logon {
             user: "xmip",
-            password,
             database: "orders",
-            plugins,
+            authentication,
             guard: None,
         }
     }
 
-    fn native(stream: TcpStream) -> Result<Session> {
-        Session::accept(stream, &Expecting::new("xmip", "secret", &NativePassword))
-    }
-
-    #[test]
-    fn a_nonce_is_printable_and_fresh() {
-        let first = fresh_nonce();
-        assert_eq!(first.len(), NONCE_LENGTH);
-        assert!(first.iter().all(|b| (b'!'..=b'~').contains(b)));
-        assert_ne!(first, fresh_nonce());
+    /// The account in `CLEAR` alone.
+    fn clear(stream: TcpStream) -> Result<Session> {
+        Session::accept(stream, &Expecting::new(&Account::offering(&[CLEAR])))
     }
 
     #[test]
     fn a_client_logs_in_queries_inserts_and_quits() {
         let (address, far) = far_end(|stream| {
-            let session = native(stream)
+            let session = clear(stream)
                 .expect("login")
                 .with_table(&["id", "payload"], &[&[Some("41"), None]])
                 .answering(|sql| {
@@ -493,9 +323,8 @@ mod tests {
             assert!(!session.guarded());
             session.serve().expect("served")
         });
-        let plugins: [&dyn Authentication; 1] = [&NativePassword];
-        let mut client =
-            Client::connect(&address, &logon("secret", &plugins), TIMEOUT).expect("logged in");
+        let speaking = Speaking("secret");
+        let mut client = Client::connect(&address, &logon(&speaking), TIMEOUT).expect("logged in");
         assert_eq!(client.server_version(), SERVER_VERSION);
         let rows = client.query("SELECT id, payload FROM inbox").expect("rows");
         assert_eq!(rows.columns, ["id", "payload"]);
@@ -525,14 +354,19 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_password_is_refused_on_both_ends() {
-        let (address, far) = far_end(|stream| native(stream).err());
-        let plugins: [&dyn Authentication; 1] = [&NativePassword];
-        let refused = Client::connect(&address, &logon("wrong", &plugins), TIMEOUT)
+    fn a_wrong_password_is_refused_on_both_ends_saying_why_on_the_far_one() {
+        let (address, far) = far_end(|stream| clear(stream).err());
+        let speaking = Speaking("wrong");
+        let refused = Client::connect(&address, &logon(&speaking), TIMEOUT)
             .err()
             .expect("refused");
         assert!(
             refused.message.contains("1045 (28000)"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            !refused.message.contains("test plugin"),
             "{}",
             refused.message
         );
@@ -543,29 +377,74 @@ mod tests {
             "{}",
             far.message
         );
+        assert!(
+            far.message.contains("the test plugin refuses 'xmip'"),
+            "{}",
+            far.message
+        );
     }
 
     #[test]
-    fn a_switch_names_the_plugin_and_a_plugin_may_ask_for_more() {
+    fn a_switch_names_the_plugin_and_a_plugin_may_ask_for_more_and_say_last() {
         let (address, far) = far_end(|stream| {
-            let expecting = Expecting::new("xmip", "secret", &Twice).greeting_in(NATIVE_PASSWORD);
+            let account = Account::offering(&[TWICE]);
+            let expecting = Expecting::new(&account).greeting_in(CLEAR);
             Session::accept(stream, &expecting).map(Session::serve)
         });
-        let plugins: [&dyn Authentication; 2] = [&NativePassword, &Twice];
-        let client = Client::connect(&address, &logon("secret", &plugins), TIMEOUT).expect("in");
+        let speaking = Speaking("secret");
+        let client = Client::connect(&address, &logon(&speaking), TIMEOUT).expect("in");
         client.close().expect("quit");
         let served = far.join().expect("thread").expect("logged in");
         assert_eq!(served.expect("served"), [] as [Event; 0]);
 
         let (address, far) = far_end(|stream| {
-            Session::accept(stream, &Expecting::new("xmip", "secret", &Twice)).err()
+            Session::accept(stream, &Expecting::new(&Account::offering(&[TWICE]))).err()
         });
-        let refused = Client::connect(&address, &logon("secret", &plugins[..1]), TIMEOUT)
+        let clear_only = ClearOnly("secret");
+        let refused = Client::connect(&address, &logon(&clear_only), TIMEOUT)
             .err()
             .expect("not spoken");
-        let said = "asks for xmip_test_twice, and this client speaks mysql_native_password";
+        let said = "asks for xmip_test_twice, and this client speaks xmip_test_clear";
         assert!(refused.message.contains(said), "{}", refused.message);
         assert!(far.join().expect("thread").is_some());
+    }
+
+    #[test]
+    fn a_login_with_no_secret_answers_empty_in_whatever_plugin_it_is_switched_to() {
+        let (address, far) = far_end(|stream| {
+            let account = Account {
+                password: "",
+                ..Account::offering(&[CLEAR])
+            };
+            Session::accept(stream, &Expecting::new(&account)).map(Session::serve)
+        });
+        let client = Client::connect(&address, &logon(&crate::NoSecret), TIMEOUT).expect("in");
+        client.close().expect("quit");
+        let served = far.join().expect("thread").expect("logged in");
+        assert_eq!(served.expect("served"), [] as [Event; 0]);
+
+        let (address, far) = far_end(|stream| clear(stream).err());
+        let refused = Client::connect(&address, &logon(&crate::NoSecret), TIMEOUT)
+            .err()
+            .expect("refused");
+        assert!(refused.message.contains("1045"), "{}", refused.message);
+        let far = far.join().expect("thread").expect("refused");
+        assert!(
+            far.message.contains("using password: NO"),
+            "{}",
+            far.message
+        );
+    }
+
+    #[test]
+    fn a_far_end_offering_nothing_greets_no_one() {
+        let (address, far) = far_end(|stream| {
+            Session::accept(stream, &Expecting::new(&Account::offering(&[]))).err()
+        });
+        let speaking = Speaking("secret");
+        assert!(Client::connect(&address, &logon(&speaking), TIMEOUT).is_err());
+        let far = far.join().expect("thread").expect("refused");
+        assert!(far.message.contains("offers no plugin"), "{}", far.message);
     }
 
     #[test]
@@ -581,16 +460,17 @@ mod tests {
         let trust = tls::trusting(signed.cert.pem().as_bytes()).expect("trust");
         let guard = tls::ClientSettings::trusting(Arc::new(trust)).named("localhost");
         let (address, far) = far_end(move |stream| {
-            let expecting = Expecting::new("xmip", "secret", &NativePassword).guarded(served);
+            let account = Account::offering(&[CLEAR]);
+            let expecting = Expecting::new(&account).guarded(served);
             let session = Session::accept(stream, &expecting).expect("login");
             assert!(session.guarded());
             let rows: [&[Option<&str>]; 1] = [&[Some("1")]];
             session.with_table(&["n"], &rows).serve().expect("served")
         });
-        let plugins: [&dyn Authentication; 1] = [&NativePassword];
+        let speaking = Speaking("secret");
         let guarded = Logon {
             guard: Some(&guard),
-            ..logon("secret", &plugins)
+            ..logon(&speaking)
         };
         let mut client = Client::connect(&address, &guarded, TIMEOUT).expect("guarded");
         assert!(client.guarded());
@@ -599,7 +479,7 @@ mod tests {
         client.close().expect("quit");
         assert_eq!(far.join().expect("thread").len(), 1);
 
-        let (address, far) = far_end(|stream| native(stream).err());
+        let (address, far) = far_end(|stream| clear(stream).err());
         let refused = Client::connect(&address, &guarded, TIMEOUT)
             .err()
             .expect("no TLS");

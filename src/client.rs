@@ -6,7 +6,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use crate::authentication::{AUTH_MORE_DATA, Authentication, Step};
+use crate::authentication::{AUTH_MORE_DATA, Authentication, begun};
 use crate::handshake::{
     CAPABILITIES, CLIENT_PROTOCOL_41, CLIENT_SSL, HandshakeResponse41, decode_auth_switch,
     decode_handshake, encode_response, encode_ssl_request,
@@ -39,12 +39,11 @@ pub struct QueryResult {
 #[derive(Clone, Copy)]
 pub struct Logon<'a> {
     pub user: &'a str,
-    /// Empty where the account has none.
-    pub password: &'a str,
     pub database: &'a str,
-    /// The plugins this client speaks: the one the greeting names where it
-    /// is among them, the first otherwise, and any a switch names.
-    pub plugins: &'a [&'a dyn Authentication],
+    /// The plugins this client presents its identity by: the one the
+    /// greeting names where it is among them, the first otherwise, and any
+    /// a switch names. The secret is theirs; the library never holds it.
+    pub authentication: &'a dyn Authentication,
     /// TLS before the login, checking the server as these settings say;
     /// the clear where `None`.
     pub guard: Option<&'a tls::ClientSettings>,
@@ -113,16 +112,23 @@ impl Client {
             self.write(&mut sequence, &encode_ssl_request(CAPABILITIES))?;
             self.guard(server, guard)?;
         }
-        let mut plugin = chosen(logon.plugins, &greeting.plugin)
-            .or_else(|| logon.plugins.first().copied())
-            .ok_or_else(|| protocol_error("a login with no plugin to answer in"))?;
-        let mut nonce = greeting.nonce;
+        let authentication = logon.authentication;
+        let spoken = authentication.plugins();
+        let plugin = if spoken.contains(&greeting.plugin.as_str()) {
+            greeting.plugin.clone()
+        } else {
+            spoken
+                .first()
+                .ok_or_else(|| protocol_error("a login with no plugin to answer in"))?
+                .to_string()
+        };
+        let mut answering = begun(authentication, &plugin, self.guarded)?;
         let response = HandshakeResponse41 {
             capabilities,
             user: logon.user.to_string(),
-            auth_response: plugin.first(logon.password, &nonce)?,
+            auth_response: answering.answer(&greeting.nonce)?.unwrap_or_default(),
             database: logon.database.to_string(),
-            plugin: plugin.plugin().to_string(),
+            plugin,
         };
         self.write(&mut sequence, &encode_response(&response))?;
         loop {
@@ -136,24 +142,12 @@ impl Client {
                 error @ Reply::Err { .. } => return Err(refused(error)),
                 Reply::Data(bytes) if bytes.first() == Some(&EOF_HEADER) => {
                     let (named, fresh) = decode_auth_switch(&bytes)?;
-                    plugin = chosen(logon.plugins, &named).ok_or_else(|| {
-                        protocol_error(format!(
-                            "the server asks for {named}, and this client speaks {}",
-                            spoken(logon.plugins)
-                        ))
-                    })?;
-                    nonce = fresh;
-                    let answer = plugin.first(logon.password, &nonce)?;
+                    answering = begun(authentication, &named, self.guarded)?;
+                    let answer = answering.answer(&fresh)?.unwrap_or_default();
                     self.write(&mut sequence, &answer)?;
                 }
                 Reply::Data(bytes) if bytes.first() == Some(&AUTH_MORE_DATA) => {
-                    let step = Step {
-                        password: logon.password,
-                        nonce: &nonce,
-                        data: &bytes[1..],
-                        guarded: self.guarded,
-                    };
-                    if let Some(answer) = plugin.more(&step)? {
+                    if let Some(answer) = answering.answer(&bytes[1..])? {
                         self.write(&mut sequence, &answer)?;
                     }
                 }
@@ -300,24 +294,6 @@ impl Client {
     }
 }
 
-/// The plugin among `plugins` named `name`.
-fn chosen<'a>(plugins: &[&'a dyn Authentication], name: &str) -> Option<&'a dyn Authentication> {
-    plugins
-        .iter()
-        .copied()
-        .find(|plugin| plugin.plugin() == name)
-}
-
-/// The plugins' names, for a refusal.
-fn spoken(plugins: &[&dyn Authentication]) -> String {
-    let names: Vec<_> = plugins.iter().map(|plugin| plugin.plugin()).collect();
-    if names.is_empty() {
-        "none".to_string()
-    } else {
-        names.join(", ")
-    }
-}
-
 fn clone(stream: &TcpStream) -> Result<TcpStream> {
     stream
         .try_clone()
@@ -384,7 +360,7 @@ mod tests {
             nonce: vec![b'n'; 20],
             capabilities: CAPABILITIES,
             status: AUTOCOMMIT | NO_BACKSLASH_ESCAPES,
-            plugin: crate::NATIVE_PASSWORD.into(),
+            plugin: crate::fixture::CLEAR.into(),
         };
         send(0, &encode_handshake(&greeting));
         let (seen, _) = read_packet(&mut reader).expect("read").expect("login");
@@ -399,12 +375,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
         let address = listener.local_addr().expect("address").to_string();
         let serving = std::thread::spawn(move || far_end(&listener));
-        let plugins: [&dyn Authentication; 1] = [&crate::NativePassword];
         let logon = Logon {
             user: "xmip",
-            password: "",
             database: "orders",
-            plugins: &plugins,
+            authentication: &crate::fixture::Speaking("secret"),
             guard: None,
         };
         let mut client =

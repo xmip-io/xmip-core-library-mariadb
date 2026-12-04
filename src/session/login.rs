@@ -1,0 +1,177 @@
+//! The far end's login: the greeting with a fresh nonce in the plugin
+//! offered first, TLS where the far end offers it and the client asks, a
+//! switch to that plugin where the client answered in one not offered, and
+//! the plugin's verdict on each thing the client sends — more asked, the
+//! client admitted, or error 1045 as a server words it.
+
+use std::io::BufReader;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::{AUTOCOMMIT, SERVER_VERSION, Session, ok};
+use crate::authentication::{Checked, more_data};
+use crate::expecting::Expecting;
+use crate::handshake::{
+    CAPABILITIES, CLIENT_SSL, HandshakeV10, NONCE_LENGTH, decode_response, encode_auth_switch,
+    encode_handshake, is_ssl_request,
+};
+use crate::result::{Reply, encode_reply};
+use crate::wire::read_packet;
+use crate::{Result, classify, guard_error, protocol_error};
+
+/// Ids handed out, one a connection.
+static CONNECTIONS: AtomicU32 = AtomicU32::new(1);
+
+impl Session {
+    /// Log the client on `stream` in, admitting only what `expecting`'s
+    /// plugins admit.
+    ///
+    /// # Errors
+    /// Where nothing is offered to log in by, the client did not answer the
+    /// greeting with a 4.1 response or asked for TLS where none is offered,
+    /// or the plugin refused it — which is told to the client as error 1045
+    /// before this returns, saying why in this error alone.
+    pub fn accept(stream: TcpStream, expecting: &Expecting<'_>) -> Result<Self> {
+        let peer = stream
+            .peer_addr()
+            .map_err(|e| classify("reading the peer's address", &e))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| classify("cloning the connection", &e))?;
+        let socket = writer
+            .try_clone()
+            .map_err(|e| classify("cloning the connection", &e))?;
+        let mut session = Self {
+            reader: BufReader::new(Box::new(stream)),
+            writer: Box::new(writer),
+            peer,
+            guarded: false,
+            user: String::new(),
+            database: String::new(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            answering: None,
+        };
+        let plugins = expecting.verification.plugins();
+        let first = plugins
+            .first()
+            .map(String::as_str)
+            .ok_or_else(|| protocol_error("this far end offers no plugin to log in by"))?;
+        let offered = expecting.guard.as_ref().map_or(0, |_| CLIENT_SSL);
+        let mut nonce = fresh_nonce();
+        let greeting = HandshakeV10 {
+            server_version: SERVER_VERSION.to_string(),
+            connection_id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+            nonce: nonce.clone(),
+            capabilities: CAPABILITIES | offered,
+            status: AUTOCOMMIT,
+            plugin: expecting.greeting.unwrap_or(first).to_string(),
+        };
+        let mut sequence = 0;
+        session.write(&mut sequence, &encode_handshake(&greeting))?;
+        let mut payload = session.login_packet(&mut sequence)?;
+        if is_ssl_request(&payload) {
+            let config = expecting.guard.as_ref().ok_or_else(|| {
+                protocol_error("the client asks for TLS, and this far end offers none")
+            })?;
+            session.guard(socket, Arc::clone(config))?;
+            payload = session.login_packet(&mut sequence)?;
+        }
+        let response = decode_response(&payload)?;
+        session.user = response.user;
+        session.database = response.database;
+        let mut said = response.auth_response;
+        let answered = !said.is_empty();
+        let verification = expecting.verification;
+        let begun = verification.begin(&response.plugin, &session.user, &nonce, session.guarded);
+        let mut checking = if let Some(checking) = begun {
+            checking
+        } else {
+            nonce = fresh_nonce();
+            session.write(&mut sequence, &encode_auth_switch(first, &nonce))?;
+            said = session.login_packet(&mut sequence)?;
+            verification
+                .begin(first, &session.user, &nonce, session.guarded)
+                .ok_or_else(|| protocol_error(format!("{first} is offered and begins nothing")))?
+        };
+        loop {
+            match checking.check(&said) {
+                Checked::More(asked) => {
+                    session.write(&mut sequence, &more_data(&asked))?;
+                    said = session.login_packet(&mut sequence)?;
+                }
+                Checked::Admitted { user, last } => {
+                    if !last.is_empty() {
+                        session.write(&mut sequence, &more_data(&last))?;
+                    }
+                    session.user = user;
+                    session.write(&mut sequence, &encode_reply(&ok(0)))?;
+                    return Ok(session);
+                }
+                Checked::Refused(why) => return Err(session.denied(&mut sequence, answered, &why)),
+            }
+        }
+    }
+
+    /// Error 1045 told to the client, as a server words it; `why` kept for
+    /// this far end's error alone.
+    fn denied(&mut self, sequence: &mut u8, answered: bool, why: &str) -> net::NetError {
+        let message = format!(
+            "Access denied for user '{}'@'{}' (using password: {})",
+            self.user,
+            self.peer.ip(),
+            if answered { "YES" } else { "NO" }
+        );
+        let reply = Reply::Err {
+            code: 1045,
+            state: "28000".to_string(),
+            message: message.clone(),
+        };
+        match self.write(sequence, &encode_reply(&reply)) {
+            Ok(()) => protocol_error(format!("{message}: {why}")),
+            Err(broken) => broken,
+        }
+    }
+
+    /// The client's next packet inside the login.
+    fn login_packet(&mut self, sequence: &mut u8) -> Result<Vec<u8>> {
+        let (seen, payload) = read_packet(&mut self.reader)?
+            .ok_or_else(|| protocol_error("the client closed inside the login"))?;
+        *sequence = seen.wrapping_add(1);
+        Ok(payload)
+    }
+
+    /// The connection handed to TLS in place, after the SSL request.
+    fn guard(&mut self, socket: TcpStream, config: Arc<tls::ServerConfig>) -> Result<()> {
+        let guarded = tls::server(socket, config).map_err(|e| guard_error(&e))?;
+        let halves = tls::duplex::split(guarded).map_err(|e| guard_error(&e))?;
+        self.reader = BufReader::new(Box::new(halves.reading));
+        self.writer = Box::new(halves.writing);
+        self.guarded = true;
+        Ok(())
+    }
+}
+
+/// Twenty printable random bytes: the challenge a password is answered
+/// against, each byte folded into `!`..`~` the way a server does so no NUL
+/// lands in a field a NUL ends.
+fn fresh_nonce() -> Vec<u8> {
+    codec::random::array::<NONCE_LENGTH>()
+        .iter()
+        .map(|byte| b'!' + byte % 94)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nonce_is_printable_and_fresh() {
+        let first = fresh_nonce();
+        assert_eq!(first.len(), NONCE_LENGTH);
+        assert!(first.iter().all(|b| (b'!'..=b'~').contains(b)));
+        assert_ne!(first, fresh_nonce());
+    }
+}

@@ -11,15 +11,18 @@
 //! in the text protocol, and closes; [`Session`] is the far end a test or
 //! the System Tests serve, not a database.
 //!
-//! **The login is a plugin's.** A client is handed the plugins it speaks
-//! ([`Authentication`]) and a far end the one it checks ([`Verification`]);
-//! the exchange around them — the first response, a switch, the packets a
-//! plugin asks for after — is this library's. The native password, which
-//! every `MariaDB` server speaks, is here ([`NativePassword`]), so the
-//! transport, the archive target and Xmip Storage reach a `MariaDB` server
-//! with nothing of their own. A server whose plugins differ carries its own
-//! beside this: MySQL's `caching_sha2_password` is the MySQL transport's,
-//! and whatever MySQL changes stays there.
+//! **The login is a plugin's.** A client is handed the plugins it presents
+//! its identity by ([`Authentication`]) and a far end the plugins it checks
+//! a login by ([`Verification`]); the exchange around them — the first
+//! response, a switch, the packets a plugin asks for after, the verdict —
+//! is this library's, and no plugin's answer is computed here. Each plugin
+//! is a mechanism in its own module (the owner, 2026-12-04: *Each
+//! authentication should be in its module aka repo*):
+//! `xmip-core-authenticate-mysql-native-password`, which every `MariaDB`
+//! server speaks, and `xmip-core-authenticate-caching-sha2-password`,
+//! MySQL's default. A transport adapts the presenters and the inward check
+//! its build links into these two seams; this library depends on neither.
+//! The tests drive the exchange with plugins of their own.
 //!
 //! **TLS is the estate's** (`xmip-core-library-tls`, ADR-0033). Asked for
 //! with the estate's `tls::ClientSettings` — the trust store the server's
@@ -41,16 +44,19 @@
 pub mod authentication;
 pub mod client;
 pub mod expecting;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
 pub mod handshake;
-pub mod native_password;
 pub mod result;
 pub mod session;
 pub mod wire;
 
-pub use authentication::{Authentication, Conversation, Step, Verification};
+pub use authentication::{
+    Answering, Authentication, Checked, Checking, NoSecret, Verification, begun, more_data,
+};
 pub use client::{Client, Logon, QueryResult, sql_error};
 pub use expecting::Expecting;
-pub use native_password::{NATIVE_PASSWORD, NativePassword};
+pub use handshake::DEFAULT_PLUGIN;
 pub use session::{Answer, Event, Insert, Session};
 
 /// What this library answers: a value, or why not.
