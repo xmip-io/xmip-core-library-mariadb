@@ -3,7 +3,7 @@ name = "xmip-core-library-mariadb"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-library-mariadb"
+repository = "https://github.com/xmip-io/xmip-core-library-mariadb"
 description = "The MariaDB client/server protocol, both halves: framing, the protocol-41 login and authentication switch, the seams a login plugin's answers and checks come through, OK, ERR, EOF and text result sets, a client over TLS where asked, and the far end a test serves."
 publish.workspace = true
 
