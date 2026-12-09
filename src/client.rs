@@ -73,7 +73,9 @@ impl Client {
     /// TLS where it was asked for, or asks for a plugin `logon` does not
     /// speak.
     pub fn connect(server: &str, logon: &Logon<'_>, timeout: Option<Duration>) -> Result<Self> {
-        let stream = net::connect(net::authority::with_default_port(server, PORT), timeout)?;
+        // A crossing, reached within the proxy settings (`net::reach`;
+        // ADR-0078).
+        let stream = net::reach(&net::authority::with_default_port(server, PORT), timeout)?;
         let socket = clone(&stream)?;
         let mut client = Self {
             reader: BufReader::new(Box::new(clone(&stream)?)),
