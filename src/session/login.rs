@@ -161,7 +161,7 @@ impl Session {
 fn fresh_nonce() -> Vec<u8> {
     codec::random::array::<NONCE_LENGTH>()
         .iter()
-        .map(|byte| b'!' + byte % 94)
+        .map(|byte| b'!'.wrapping_add(byte % 94))
         .collect()
 }
 

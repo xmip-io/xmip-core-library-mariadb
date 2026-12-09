@@ -161,7 +161,7 @@ pub trait Verification: Sync {
 /// `data` as the plugin's own packet, `0x01` first.
 #[must_use]
 pub fn more_data(data: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(data.len() + 1);
+    let mut payload = Vec::with_capacity(data.len().saturating_add(1));
     payload.push(AUTH_MORE_DATA);
     payload.extend_from_slice(data);
     payload

@@ -88,8 +88,9 @@ pub struct HandshakeResponse41 {
 pub fn encode_handshake(greeting: &HandshakeV10) -> Vec<u8> {
     // The nonce, cut or filled to its length.
     let mut nonce = [b'x'; NONCE_LENGTH];
-    let given = greeting.nonce.len().min(NONCE_LENGTH);
-    nonce[..given].copy_from_slice(&greeting.nonce[..given]);
+    for (to, from) in nonce.iter_mut().zip(&greeting.nonce) {
+        *to = *from;
+    }
     let (first, second) = nonce.split_at(8);
     let [low, middle, high, top] = greeting.capabilities.to_le_bytes();
     let mut out = vec![PROTOCOL_VERSION];
@@ -182,6 +183,10 @@ pub fn is_ssl_request(payload: &[u8]) -> bool {
 /// An answer longer than its one-byte length holds.
 pub fn encode_response(response: &HandshakeResponse41) -> Result<Vec<u8>> {
     let answer = &response.auth_response;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+    )]
     let length = u8::try_from(answer.len()).map_err(|_| {
         protocol_error(format!(
             "an answer of {} bytes is longer than its one-byte length holds",
@@ -218,6 +223,11 @@ pub fn decode_response(payload: &[u8]) -> Result<HandshakeResponse41> {
     cursor.skip(4 + 1 + 23)?;
     let user = cursor.cstring()?;
     let auth_response = if capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the value does not fit, which the \
+                      refusal says"
+        )]
         let length = usize::try_from(cursor.lenenc_int()?)
             .map_err(|_| protocol_error("an answer longer than memory"))?;
         cursor.take(length)?.to_vec()
@@ -333,7 +343,7 @@ mod tests {
         assert_eq!(request.len(), SSL_REQUEST_LENGTH);
         assert!(is_ssl_request(&request));
         assert!(!is_ssl_request(&encode_ssl_request(0)[..31]), "too short");
-        let mut plain = request.clone();
+        let mut plain = request;
         plain[1] &= !0x08;
         assert!(!is_ssl_request(&plain), "without CLIENT_SSL");
     }

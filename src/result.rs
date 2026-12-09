@@ -92,8 +92,9 @@ pub fn write_reply(out: &mut Vec<u8>, reply: &Reply) {
 /// filled with zeros to five characters.
 pub fn write_error(out: &mut Vec<u8>, code: u16, state: &str, message: &str) {
     let mut five = [b'0'; 5];
-    let given = state.len().min(five.len());
-    five[..given].copy_from_slice(&state.as_bytes()[..given]);
+    for (to, from) in five.iter_mut().zip(state.as_bytes()) {
+        *to = *from;
+    }
     out.byte(ERR_HEADER)
         .u16_le(code)
         .byte(b'#')
@@ -170,6 +171,10 @@ pub fn write_column_count(out: &mut Vec<u8>, count: usize) {
 ///
 /// # Errors
 /// A payload that is not one length-encoded integer.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+)]
 pub fn decode_column_count(payload: &[u8]) -> Result<usize> {
     let mut cursor = Cursor::new(payload);
     let count = cursor.lenenc_int()?;

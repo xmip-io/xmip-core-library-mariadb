@@ -170,7 +170,8 @@ impl Client {
                     self.write(&mut sequence, &answer)?;
                 }
                 Reply::Data(bytes) if bytes.first() == Some(&AUTH_MORE_DATA) => {
-                    if let Some(answer) = answering.answer(&bytes[1..])? {
+                    let more = bytes.get(1..).unwrap_or_default();
+                    if let Some(answer) = answering.answer(more)? {
                         self.write(&mut sequence, &answer)?;
                     }
                 }

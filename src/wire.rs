@@ -47,7 +47,7 @@ pub fn encode_command(command: &Command<'_>) -> Vec<u8> {
     match command {
         Command::Quit => vec![COM_QUIT],
         Command::Query(sql) => {
-            let mut out = Vec::with_capacity(sql.len() + 1);
+            let mut out = Vec::with_capacity(sql.len().saturating_add(1));
             out.byte(COM_QUERY).bytes(sql.as_bytes());
             out
         }
@@ -73,7 +73,7 @@ pub fn decode_command(payload: &[u8]) -> Result<Command<'static>> {
 /// `payload` as one packet or more, `sequence` counting them.
 #[must_use]
 pub fn frame(sequence: &mut u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 4);
+    let mut out = Vec::with_capacity(payload.len().saturating_add(4));
     frame_into(&mut out, sequence, payload);
     out
 }
@@ -126,8 +126,11 @@ pub fn read_packet(reader: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>> {
             .ok_or_else(|| protocol_error("a payload longer than memory"))?;
         ceiling::within(end, MAX_BODY, "Xmip reads in one payload")?;
         payload.resize(end, 0);
+        let unread = payload
+            .get_mut(start..)
+            .ok_or_else(|| protocol_error("a payload longer than memory"))?;
         reader
-            .read_exact(&mut payload[start..])
+            .read_exact(unread)
             .map_err(|e| classify("reading a packet payload", &e))?;
         if length < MAX_PACKET {
             return Ok(first.map(|sequence| (sequence, payload)));
@@ -172,11 +175,18 @@ impl MariaDb for Cursor<'_> {
             }
         };
         let mut bytes = [0u8; 8];
-        bytes[..width].copy_from_slice(self.take(width)?);
+        for (to, from) in bytes.iter_mut().zip(self.take(width)?) {
+            *to = *from;
+        }
         Ok(u64::from_le_bytes(bytes))
     }
 
     fn lenenc_str(&mut self) -> Result<String> {
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the value does not fit, which the \
+                      refusal says"
+        )]
         let length = usize::try_from(self.lenenc_int()?)
             .map_err(|_| protocol_error("a string longer than memory"))?;
         Ok(Form::Utf8.decode(self.take(length)?)?)
@@ -211,8 +221,8 @@ impl MariaDbWrite for Vec<u8> {
     }
 
     fn lenenc_bytes(&mut self, bytes: &[u8]) -> &mut Self {
-        self.lenenc_int(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-            .bytes(bytes)
+        // A usize is at most 64 bits on every target Rust builds for.
+        self.lenenc_int(bytes.len() as u64).bytes(bytes)
     }
 
     fn cstring(&mut self, text: &str) -> &mut Self {
