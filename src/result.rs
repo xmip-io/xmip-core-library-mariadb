@@ -55,6 +55,12 @@ pub enum Reply {
 #[must_use]
 pub fn encode_reply(reply: &Reply) -> Vec<u8> {
     let mut out = Vec::new();
+    write_reply(&mut out, reply);
+    out
+}
+
+/// `reply` as a payload at the end of `out`; `Data` is its bytes.
+pub fn write_reply(out: &mut Vec<u8>, reply: &Reply) {
     match reply {
         Reply::Ok {
             affected_rows,
@@ -62,35 +68,37 @@ pub fn encode_reply(reply: &Reply) -> Vec<u8> {
             status,
             warnings,
         } => {
-            out.push(OK_HEADER);
-            out.lenenc_int(*affected_rows).lenenc_int(*last_insert_id);
-            out.extend_from_slice(&status.to_le_bytes());
-            out.extend_from_slice(&warnings.to_le_bytes());
+            out.byte(OK_HEADER)
+                .lenenc_int(*affected_rows)
+                .lenenc_int(*last_insert_id)
+                .u16_le(*status)
+                .u16_le(*warnings);
         }
         Reply::Err {
             code,
             state,
             message,
-        } => {
-            out.push(ERR_HEADER);
-            out.extend_from_slice(&code.to_le_bytes());
-            out.push(b'#');
-            let mut state = state.clone();
-            state.truncate(5);
-            while state.len() < 5 {
-                state.push('0');
-            }
-            out.extend_from_slice(state.as_bytes());
-            out.extend_from_slice(message.as_bytes());
-        }
+        } => write_error(out, *code, state, message),
         Reply::Eof { warnings, status } => {
-            out.push(EOF_HEADER);
-            out.extend_from_slice(&warnings.to_le_bytes());
-            out.extend_from_slice(&status.to_le_bytes());
+            out.byte(EOF_HEADER).u16_le(*warnings).u16_le(*status);
         }
-        Reply::Data(bytes) => out.extend_from_slice(bytes),
+        Reply::Data(bytes) => {
+            out.bytes(bytes);
+        }
     }
-    out
+}
+
+/// An ERR packet as a payload at the end of `out`, its `state` cut or
+/// filled with zeros to five characters.
+pub fn write_error(out: &mut Vec<u8>, code: u16, state: &str, message: &str) {
+    let mut five = [b'0'; 5];
+    let given = state.len().min(five.len());
+    five[..given].copy_from_slice(&state.as_bytes()[..given]);
+    out.byte(ERR_HEADER)
+        .u16_le(code)
+        .byte(b'#')
+        .bytes(&five)
+        .bytes(message.as_bytes());
 }
 
 /// The reply a payload carries.
@@ -151,12 +159,11 @@ pub fn decode_in_result_set(payload: &[u8]) -> Result<Reply> {
     }
 }
 
-/// A count of columns, as the packet that opens a result set.
-#[must_use]
-pub fn encode_column_count(count: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.lenenc_int(u64::try_from(count).unwrap_or(u64::MAX));
-    out
+/// A count of columns, as the packet that opens a result set, at the end
+/// of `out`.
+pub fn write_column_count(out: &mut Vec<u8>, count: usize) {
+    // A usize is at most 64 bits on every target Rust builds for.
+    out.lenenc_int(count as u64);
 }
 
 /// The count a result set opens with.
@@ -173,24 +180,22 @@ pub fn decode_column_count(payload: &[u8]) -> Result<usize> {
 }
 
 /// A column definition naming `name`, typed as a string with no table
-/// behind it — enough for a reader that takes every value as text.
-#[must_use]
-pub fn encode_column(name: &str) -> Vec<u8> {
-    let mut out = Vec::new();
+/// behind it — enough for a reader that takes every value as text — at
+/// the end of `out`.
+pub fn write_column(out: &mut Vec<u8>, name: &str) {
     out.lenenc_bytes(b"def") // catalog
         .lenenc_bytes(b"")
         .lenenc_bytes(b"")
         .lenenc_bytes(b"")
         .lenenc_bytes(name.as_bytes())
         .lenenc_bytes(name.as_bytes())
-        .lenenc_int(FIXED_FIELDS);
-    out.extend_from_slice(&45u16.to_le_bytes()); // utf8mb4
-    out.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // column length
-    out.push(VAR_STRING);
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.push(0); // decimals
-    out.extend_from_slice(&[0, 0]);
-    out
+        .lenenc_int(FIXED_FIELDS)
+        .u16_le(45) // utf8mb4
+        .u32_le(0xffff_ffff) // column length
+        .byte(VAR_STRING)
+        .u16_le(0) // flags
+        .byte(0) // decimals
+        .bytes(&[0, 0]);
 }
 
 /// The name a column definition carries.
@@ -205,17 +210,14 @@ pub fn decode_column(payload: &[u8]) -> Result<String> {
     cursor.lenenc_str()
 }
 
-/// One row, each value as text or NULL.
-#[must_use]
-pub fn encode_row(values: &[Option<String>]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// One row, each value as text or NULL, at the end of `out`.
+pub fn write_row(out: &mut Vec<u8>, values: &[Option<String>]) {
     for value in values {
         match value {
             Some(text) => out.lenenc_bytes(text.as_bytes()),
             None => out.byte(NULL_VALUE),
         };
     }
-    out
 }
 
 /// The `count` values a row carries.
@@ -263,21 +265,25 @@ mod tests {
             Reply::Data(vec![0xfe, 1, 2, 3, 4, 5, 6, 7, 8]),
         ] {
             let bytes = encode_reply(&reply);
-            assert_eq!(decode_reply(&bytes).expect("reply"), reply);
+            assert_eq!(
+                decode_reply(&bytes).expect("the reply should decode"),
+                reply
+            );
         }
         assert!(decode_reply(&[]).is_err());
         assert!(decode_reply(&[OK_HEADER, 1]).is_err(), "breaks off");
         assert_eq!(
-            decode_in_result_set(&[0, 2, b'4', b'1']).expect("a row"),
+            decode_in_result_set(&[0, 2, b'4', b'1']).expect("a row should read"),
             Reply::Data(vec![0, 2, b'4', b'1']),
             "an empty first value is not OK"
         );
         assert_matches!(
-            decode_in_result_set(&[EOF_HEADER, 0, 0, 2, 0]).expect("eof"),
+            decode_in_result_set(&[EOF_HEADER, 0, 0, 2, 0]).expect("the EOF should decode"),
             Reply::Eof { .. }
         );
         assert_eq!(
-            decode_reply(&[ERR_HEADER, 0x15, 0x04, b'n', b'o']).expect("no state"),
+            decode_reply(&[ERR_HEADER, 0x15, 0x04, b'n', b'o'])
+                .expect("an error with no state should decode"),
             Reply::Err {
                 code: 1045,
                 state: String::new(),
@@ -294,21 +300,26 @@ mod tests {
 
     #[test]
     fn a_result_set_is_a_count_definitions_and_rows() {
+        let mut bytes = Vec::new();
+        write_column_count(&mut bytes, 2);
         assert_eq!(
-            decode_column_count(&encode_column_count(2)).expect("count"),
+            decode_column_count(&bytes).expect("the count should decode"),
             2
         );
         assert!(decode_column_count(&[2, 0]).is_err(), "something after it");
         assert!(decode_column_count(&[NULL_VALUE]).is_err());
+        bytes.clear();
+        write_column(&mut bytes, "payload");
         assert_eq!(
-            decode_column(&encode_column("payload")).expect("name"),
+            decode_column(&bytes).expect("the definition should decode"),
             "payload"
         );
         assert!(decode_column(&[3, b'd', b'e']).is_err(), "breaks off");
         let row = vec![Some("41".to_string()), None, Some(String::new())];
-        let bytes = encode_row(&row);
+        bytes.clear();
+        write_row(&mut bytes, &row);
         assert_eq!(bytes, [2, b'4', b'1', NULL_VALUE, 0]);
-        assert_eq!(decode_row(&bytes, 3).expect("row"), row);
+        assert_eq!(decode_row(&bytes, 3).expect("the row should decode"), row);
         assert!(decode_row(&bytes, 4).is_err(), "fewer values than columns");
         assert!(decode_row(&[5, b'x'], 1).is_err(), "breaks off");
     }

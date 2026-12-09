@@ -17,6 +17,30 @@ pub const TWICE: &str = "xmip_test_twice";
 /// A client presenting this password in both test plugins, `CLEAR` first.
 pub struct Speaking(pub &'static str);
 
+/// Not the password.
+impl core::fmt::Debug for Speaking {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Speaking").finish_non_exhaustive()
+    }
+}
+
+/// Not the password.
+impl core::fmt::Debug for ClearOnly {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("ClearOnly").finish_non_exhaustive()
+    }
+}
+
+/// Not the password.
+impl core::fmt::Debug for Account {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Account")
+            .field("user", &self.user)
+            .field("offered", &self.offered)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Authentication for Speaking {
     fn plugins(&self) -> Vec<&str> {
         vec![CLEAR, TWICE]
@@ -75,7 +99,7 @@ impl Answering for Again {
             self.answered = true;
             return Ok(Some(self.password.as_bytes().to_vec()));
         }
-        let again = format!("{}!", self.password).into_bytes();
+        let again = [self.password.as_bytes(), b"!"].concat();
         Ok((said == b"once more").then_some(again))
     }
 }

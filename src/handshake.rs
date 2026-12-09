@@ -86,25 +86,31 @@ pub struct HandshakeResponse41 {
 /// `greeting` as a payload.
 #[must_use]
 pub fn encode_handshake(greeting: &HandshakeV10) -> Vec<u8> {
-    let mut nonce = greeting.nonce.clone();
-    nonce.resize(NONCE_LENGTH, b'x');
-    let capabilities = greeting.capabilities.to_le_bytes();
+    // The nonce, cut or filled to its length.
+    let mut nonce = [b'x'; NONCE_LENGTH];
+    let given = greeting.nonce.len().min(NONCE_LENGTH);
+    nonce[..given].copy_from_slice(&greeting.nonce[..given]);
+    let (first, second) = nonce.split_at(8);
+    let [low, middle, high, top] = greeting.capabilities.to_le_bytes();
     let mut out = vec![PROTOCOL_VERSION];
     out.cstring(&greeting.server_version)
         .u32_le(greeting.connection_id)
-        .bytes(&nonce[..8])
+        .bytes(first)
         .byte(0)
-        .bytes(&capabilities[..2])
+        .bytes(&[low, middle])
         .byte(UTF8MB4)
         .u16_le(greeting.status)
-        .bytes(&capabilities[2..])
-        .byte(u8::try_from(NONCE_LENGTH + 1).unwrap_or(21))
+        .bytes(&[high, top])
+        .byte(NONCE_FIELD)
         .bytes(&[0u8; 10])
-        .bytes(&nonce[8..])
+        .bytes(second)
         .byte(0)
         .cstring(&greeting.plugin);
     out
 }
+
+/// The nonce's length as the greeting writes it, its NUL counted.
+const NONCE_FIELD: u8 = 21;
 
 /// The greeting a payload carries.
 ///
@@ -171,23 +177,32 @@ pub fn is_ssl_request(payload: &[u8]) -> bool {
 }
 
 /// `response` as a payload.
-#[must_use]
-pub fn encode_response(response: &HandshakeResponse41) -> Vec<u8> {
+///
+/// # Errors
+/// An answer longer than its one-byte length holds.
+pub fn encode_response(response: &HandshakeResponse41) -> Result<Vec<u8>> {
+    let answer = &response.auth_response;
+    let length = u8::try_from(answer.len()).map_err(|_| {
+        protocol_error(format!(
+            "an answer of {} bytes is longer than its one-byte length holds",
+            answer.len()
+        ))
+    })?;
     let mut out = Vec::new();
     out.u32_le(response.capabilities)
         .u32_le(MAX_PACKET_SIZE)
         .byte(UTF8MB4)
         .bytes(&[0u8; 23])
         .cstring(&response.user)
-        .byte(u8::try_from(response.auth_response.len()).unwrap_or(u8::MAX))
-        .bytes(&response.auth_response);
+        .byte(length)
+        .bytes(answer);
     if response.capabilities & CLIENT_CONNECT_WITH_DB != 0 {
         out.cstring(&response.database);
     }
     if response.capabilities & CLIENT_PLUGIN_AUTH != 0 {
         out.cstring(&response.plugin);
     }
-    out
+    Ok(out)
 }
 
 /// The response a payload carries.
@@ -203,7 +218,8 @@ pub fn decode_response(payload: &[u8]) -> Result<HandshakeResponse41> {
     cursor.skip(4 + 1 + 23)?;
     let user = cursor.cstring()?;
     let auth_response = if capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
-        let length = usize::try_from(cursor.lenenc_int()?).unwrap_or(0);
+        let length = usize::try_from(cursor.lenenc_int()?)
+            .map_err(|_| protocol_error("an answer longer than memory"))?;
         cursor.take(length)?.to_vec()
     } else if capabilities & CLIENT_SECURE_CONNECTION != 0 {
         let length = usize::from(cursor.byte()?);
@@ -249,10 +265,7 @@ pub fn decode_auth_switch(payload: &[u8]) -> Result<(String, Vec<u8>)> {
     let mut cursor = Cursor::new(payload);
     cursor.skip(1)?;
     let plugin = cursor.cstring()?;
-    let mut nonce = cursor.take_rest().to_vec();
-    if nonce.last() == Some(&0) {
-        nonce.pop();
-    }
+    let nonce = cursor.take_rest().trim_suffix(&[0]).to_vec();
     Ok((plugin, nonce))
 }
 
@@ -272,7 +285,11 @@ mod tests {
         };
         let bytes = encode_handshake(&greeting);
         assert_eq!(bytes[0], PROTOCOL_VERSION);
-        assert_eq!(decode_handshake(&bytes).expect("greeting"), greeting);
+        assert_eq!(usize::from(NONCE_FIELD), NONCE_LENGTH + 1);
+        assert_eq!(
+            decode_handshake(&bytes).expect("the greeting should decode"),
+            greeting
+        );
         assert!(decode_handshake(&[9, 0]).is_err(), "version 9");
         assert!(decode_handshake(&bytes[..12]).is_err(), "breaks off");
 
@@ -283,8 +300,11 @@ mod tests {
             database: "orders".into(),
             plugin: DEFAULT_PLUGIN.into(),
         };
-        let bytes = encode_response(&response);
-        assert_eq!(decode_response(&bytes).expect("response"), response);
+        let bytes = encode_response(&response).expect("a 20-byte answer should encode");
+        assert_eq!(
+            decode_response(&bytes).expect("the response should decode"),
+            response
+        );
         assert!(decode_response(&[0, 0, 0, 0]).is_err(), "not 4.1");
         assert!(decode_response(&bytes[..40]).is_err(), "breaks off");
         assert!(!is_ssl_request(&bytes), "a response is not an SSL request");
@@ -295,8 +315,16 @@ mod tests {
             plugin: DEFAULT_PLUGIN.into(),
             ..response
         };
-        let bytes = encode_response(&no_database);
-        assert_eq!(decode_response(&bytes).expect("older client"), no_database);
+        let bytes = encode_response(&no_database).expect("a 20-byte answer should encode");
+        assert_eq!(
+            decode_response(&bytes).expect("an older client's response should decode"),
+            no_database
+        );
+        let long = HandshakeResponse41 {
+            auth_response: vec![1; 256],
+            ..no_database
+        };
+        assert!(encode_response(&long).is_err(), "over the one-byte length");
     }
 
     #[test]
@@ -313,7 +341,7 @@ mod tests {
     #[test]
     fn an_auth_switch_names_its_plugin_and_nonce() {
         let payload = encode_auth_switch("caching_sha2_password", b"nonce-nonce-nonce-no");
-        let (plugin, nonce) = decode_auth_switch(&payload).expect("switch");
+        let (plugin, nonce) = decode_auth_switch(&payload).expect("the switch should decode");
         assert_eq!(plugin, "caching_sha2_password");
         assert_eq!(nonce, b"nonce-nonce-nonce-no");
         assert!(decode_auth_switch(&[0xfe, b'x']).is_err());

@@ -49,6 +49,17 @@ pub struct Logon<'a> {
     pub guard: Option<&'a tls::ClientSettings>,
 }
 
+impl core::fmt::Debug for Logon<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Logon")
+            .field("user", &self.user)
+            .field("database", &self.database)
+            .field("plugins", &self.authentication.plugins())
+            .field("guarded", &self.guard.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One logged-in connection, kept between statements while the server
 /// keeps it open.
 pub struct Client {
@@ -62,6 +73,18 @@ pub struct Client {
     /// The status flags the server last said: in its greeting, then in
     /// every OK packet.
     status: u16,
+}
+
+impl core::fmt::Debug for Client {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client")
+            .field("socket", &self.socket)
+            .field("guarded", &self.guarded)
+            .field("server_version", &self.server_version)
+            .field("connection_id", &self.connection_id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -115,7 +138,7 @@ impl Client {
         let authentication = logon.authentication;
         let spoken = authentication.plugins();
         let plugin = if spoken.contains(&greeting.plugin.as_str()) {
-            greeting.plugin.clone()
+            greeting.plugin
         } else {
             spoken
                 .first()
@@ -130,7 +153,7 @@ impl Client {
             database: logon.database.to_string(),
             plugin,
         };
-        self.write(&mut sequence, &encode_response(&response))?;
+        self.write(&mut sequence, &encode_response(&response)?)?;
         loop {
             let (seen, payload) = self.read("the login's answer")?;
             sequence = seen.wrapping_add(1);
@@ -220,10 +243,7 @@ impl Client {
     /// Where the server went away or answered with an error.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
         let mut sequence = 0;
-        self.write(
-            &mut sequence,
-            &encode_command(&Command::Query(sql.to_string())),
-        )?;
+        self.write(&mut sequence, &encode_command(&Command::Query(sql.into())))?;
         let (_, payload) = self.read("the query's answer")?;
         let count = match decode_reply(&payload)? {
             Reply::Ok {
@@ -339,12 +359,12 @@ mod tests {
     /// A far end whose greeting and login OK carry `NO_BACKSLASH_ESCAPES`,
     /// and whose OK to the one statement after clears it.
     fn far_end(listener: &std::net::TcpListener) {
-        let (stream, _) = listener.accept().expect("accepted");
-        let mut reader = BufReader::new(stream.try_clone().expect("cloned"));
+        let (stream, _) = listener.accept().expect("a connection should be accepted");
+        let mut reader = BufReader::new(stream.try_clone().expect("the stream should clone"));
         let mut writer = stream;
         let mut send = |sequence: u8, payload: &[u8]| {
             let framed = frame(&mut { sequence }, payload);
-            writer.write_all(&framed).expect("written");
+            writer.write_all(&framed).expect("it should be written");
         };
         let ok = |status| {
             encode_reply(&Reply::Ok {
@@ -363,17 +383,27 @@ mod tests {
             plugin: crate::fixture::CLEAR.into(),
         };
         send(0, &encode_handshake(&greeting));
-        let (seen, _) = read_packet(&mut reader).expect("read").expect("login");
+        let (seen, _) = read_packet(&mut reader)
+            .expect("the read should succeed")
+            .expect("the login should succeed");
         send(seen.wrapping_add(1), &ok(AUTOCOMMIT | NO_BACKSLASH_ESCAPES));
-        read_packet(&mut reader).expect("read").expect("statement");
+        read_packet(&mut reader)
+            .expect("the read should succeed")
+            .expect("the statement should run");
         send(1, &ok(AUTOCOMMIT));
-        read_packet(&mut reader).expect("read").expect("quit");
+        read_packet(&mut reader)
+            .expect("the read should succeed")
+            .expect("the quit should be sent");
     }
 
     #[test]
     fn the_dialect_follows_the_status_the_greeting_and_each_ok_carry() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
-        let address = listener.local_addr().expect("address").to_string();
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("a local port should bind");
+        let address = listener
+            .local_addr()
+            .expect("the listener should have an address")
+            .to_string();
         let serving = std::thread::spawn(move || far_end(&listener));
         let logon = Logon {
             user: "xmip",
@@ -381,21 +411,23 @@ mod tests {
             authentication: &crate::fixture::Speaking("secret"),
             guard: None,
         };
-        let mut client =
-            Client::connect(&address, &logon, Some(Duration::from_secs(5))).expect("logged in");
+        let mut client = Client::connect(&address, &logon, Some(Duration::from_secs(5)))
+            .expect("it should log in");
         assert_eq!(
             client.dialect().quote_text("a\\'"),
             "'a\\'''",
             "NO_BACKSLASH_ESCAPES: a backslash is itself"
         );
-        client.execute("SET sql_mode = ''").expect("set");
+        client
+            .execute("SET sql_mode = ''")
+            .expect("it should be set");
         assert_eq!(
             client.dialect().quote_text("a\\'"),
             "'a\\\\'''",
             "the default mode: a backslash escaped"
         );
-        client.close().expect("quit");
-        serving.join().expect("the far end");
+        client.close().expect("the quit should be sent");
+        serving.join().expect("the far end should not panic");
     }
 
     #[test]
