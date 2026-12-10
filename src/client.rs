@@ -74,7 +74,7 @@ impl Client {
     /// speak.
     pub fn connect(server: &str, logon: &Logon<'_>, timeout: Option<Duration>) -> Result<Self> {
         // A crossing, reached within the proxy settings (`net::reach`;
-        // ADR-0078).
+        // ADR-0079).
         let stream = net::reach(&net::authority::with_default_port(server, PORT), timeout)?;
         let socket = clone(&stream)?;
         let mut client = Self {
