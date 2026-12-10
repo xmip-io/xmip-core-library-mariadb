@@ -15,6 +15,16 @@ pub struct Expecting<'a> {
     pub(crate) greeting: Option<&'a str>,
 }
 
+impl core::fmt::Debug for Expecting<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Expecting")
+            .field("plugins", &self.verification.plugins())
+            .field("guarded", &self.guard.is_some())
+            .field("greeting", &self.greeting)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> Expecting<'a> {
     /// A login checked by `verification`, in the clear.
     #[must_use]

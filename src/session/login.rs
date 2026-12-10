@@ -16,7 +16,7 @@ use crate::handshake::{
     CAPABILITIES, CLIENT_SSL, HandshakeV10, NONCE_LENGTH, decode_response, encode_auth_switch,
     encode_handshake, is_ssl_request,
 };
-use crate::result::{Reply, encode_reply};
+use crate::result::Reply;
 use crate::wire::read_packet;
 use crate::{Result, classify, guard_error, protocol_error};
 
@@ -52,6 +52,8 @@ impl Session {
             columns: Vec::new(),
             rows: Vec::new(),
             answering: None,
+            payload: Vec::new(),
+            out: Vec::new(),
         };
         let plugins = expecting.verification.plugins();
         let first = plugins
@@ -106,7 +108,7 @@ impl Session {
                         session.write(&mut sequence, &more_data(&last))?;
                     }
                     session.user = user;
-                    session.write(&mut sequence, &encode_reply(&ok(0)))?;
+                    session.reply(&mut sequence, &ok(0))?;
                     return Ok(session);
                 }
                 Checked::Refused(why) => return Err(session.denied(&mut sequence, answered, &why)),
@@ -128,7 +130,7 @@ impl Session {
             state: "28000".to_string(),
             message: message.clone(),
         };
-        match self.write(sequence, &encode_reply(&reply)) {
+        match self.reply(sequence, &reply) {
             Ok(()) => protocol_error(format!("{message}: {why}")),
             Err(broken) => broken,
         }
@@ -159,7 +161,7 @@ impl Session {
 fn fresh_nonce() -> Vec<u8> {
     codec::random::array::<NONCE_LENGTH>()
         .iter()
-        .map(|byte| b'!' + byte % 94)
+        .map(|byte| b'!'.wrapping_add(byte % 94))
         .collect()
 }
 
