@@ -25,6 +25,10 @@ pub const PORT: u16 = 3306;
 /// `NO_BACKSLASH_ESCAPES`, so a backslash in a literal is itself.
 pub const NO_BACKSLASH_ESCAPES: u16 = 0x0200;
 
+/// `SERVER_STATUS_AUTOCOMMIT`: the server commits each statement as it ends.
+/// Without it, what a statement wrote is rolled back as the session ends.
+pub(crate) const AUTOCOMMIT: u16 = 0x0002;
+
 /// What a query came back with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryResult {
@@ -71,7 +75,7 @@ pub struct Client {
     server_version: String,
     connection_id: u32,
     /// The status flags the server last said: in its greeting, then in
-    /// every OK packet.
+    /// every OK packet and at every result set's end.
     status: u16,
 }
 
@@ -240,11 +244,22 @@ impl Client {
         &self.socket
     }
 
-    /// Run `sql` and take its rows.
+    /// Run `sql`, take its rows, and have what it did committed: by the
+    /// server where its session commits each statement, by a `COMMIT` after
+    /// it where the status says the session does not.
     ///
     /// # Errors
     /// Where the server went away or answered with an error.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        let result = self.run(sql)?;
+        if self.status & AUTOCOMMIT == 0 {
+            self.run("COMMIT")?;
+        }
+        Ok(result)
+    }
+
+    /// One statement and its answer.
+    fn run(&mut self, sql: &str) -> Result<QueryResult> {
         let mut sequence = 0;
         self.write(&mut sequence, &encode_command(&Command::Query(sql.into())))?;
         let (_, payload) = self.read("the query's answer")?;
@@ -278,7 +293,10 @@ impl Client {
         loop {
             let (_, payload) = self.read("a row")?;
             match decode_in_result_set(&payload)? {
-                Reply::Eof { .. } => return Ok(result),
+                Reply::Eof { status, .. } => {
+                    self.status = status;
+                    return Ok(result);
+                }
                 error @ Reply::Err { .. } => return Err(refused(error)),
                 Reply::Data(bytes) => result.rows.push(decode_row(&bytes, count)?),
                 Reply::Ok { .. } => return Err(protocol_error("OK in the middle of the rows")),
@@ -356,8 +374,6 @@ mod tests {
     use super::*;
     use crate::handshake::{HandshakeV10, encode_handshake};
     use crate::result::encode_reply;
-
-    const AUTOCOMMIT: u16 = 2;
 
     /// A far end whose greeting and login OK carry `NO_BACKSLASH_ESCAPES`,
     /// and whose OK to the one statement after clears it.

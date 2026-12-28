@@ -4,13 +4,14 @@
 //! the plugin's verdict on each thing the client sends — more asked, the
 //! client admitted, or error 1045 as a server words it.
 
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{AUTOCOMMIT, SERVER_VERSION, Session, ok};
+use super::{SERVER_VERSION, Session, ok};
 use crate::authentication::{Checked, more_data};
+use crate::client::AUTOCOMMIT;
 use crate::expecting::Expecting;
 use crate::handshake::{
     CAPABILITIES, CLIENT_SSL, HandshakeV10, NONCE_LENGTH, decode_response, encode_auth_switch,
@@ -52,6 +53,7 @@ impl Session {
             columns: Vec::new(),
             rows: Vec::new(),
             answering: None,
+            status: AUTOCOMMIT,
             payload: Vec::new(),
             out: Vec::new(),
         };
@@ -72,13 +74,16 @@ impl Session {
         };
         let mut sequence = 0;
         session.write(&mut sequence, &encode_handshake(&greeting))?;
-        let mut payload = session.login_packet(&mut sequence)?;
+        // Read off the socket itself, never ahead: a client that asks for
+        // TLS sends its handshake after this packet without waiting, and
+        // what a buffered read took of it would be lost to TLS.
+        let mut payload = login_packet(&mut &socket, &mut sequence)?;
         if is_ssl_request(&payload) {
             let config = expecting.guard.as_ref().ok_or_else(|| {
                 protocol_error("the client asks for TLS, and this far end offers none")
             })?;
             session.guard(socket, Arc::clone(config))?;
-            payload = session.login_packet(&mut sequence)?;
+            payload = login_packet(&mut session.reader, &mut sequence)?;
         }
         let response = decode_response(&payload)?;
         session.user = response.user;
@@ -92,7 +97,7 @@ impl Session {
         } else {
             nonce = fresh_nonce();
             session.write(&mut sequence, &encode_auth_switch(first, &nonce))?;
-            said = session.login_packet(&mut sequence)?;
+            said = login_packet(&mut session.reader, &mut sequence)?;
             verification
                 .begin(first, &session.user, &nonce, session.guarded)
                 .ok_or_else(|| protocol_error(format!("{first} is offered and begins nothing")))?
@@ -101,14 +106,14 @@ impl Session {
             match checking.check(&said) {
                 Checked::More(asked) => {
                     session.write(&mut sequence, &more_data(&asked))?;
-                    said = session.login_packet(&mut sequence)?;
+                    said = login_packet(&mut session.reader, &mut sequence)?;
                 }
                 Checked::Admitted { user, last } => {
                     if !last.is_empty() {
                         session.write(&mut sequence, &more_data(&last))?;
                     }
                     session.user = user;
-                    session.reply(&mut sequence, &ok(0))?;
+                    session.reply(&mut sequence, &ok(0, AUTOCOMMIT))?;
                     return Ok(session);
                 }
                 Checked::Refused(why) => return Err(session.denied(&mut sequence, answered, &why)),
@@ -136,14 +141,6 @@ impl Session {
         }
     }
 
-    /// The client's next packet inside the login.
-    fn login_packet(&mut self, sequence: &mut u8) -> Result<Vec<u8>> {
-        let (seen, payload) = read_packet(&mut self.reader)?
-            .ok_or_else(|| protocol_error("the client closed inside the login"))?;
-        *sequence = seen.wrapping_add(1);
-        Ok(payload)
-    }
-
     /// The connection handed to TLS in place, after the SSL request.
     fn guard(&mut self, socket: TcpStream, config: Arc<tls::ServerConfig>) -> Result<()> {
         let guarded = tls::server(socket, config).map_err(|e| guard_error(&e))?;
@@ -153,6 +150,14 @@ impl Session {
         self.guarded = true;
         Ok(())
     }
+}
+
+/// The client's next packet inside the login, off `reader`.
+fn login_packet(reader: &mut impl Read, sequence: &mut u8) -> Result<Vec<u8>> {
+    let (seen, payload) =
+        read_packet(reader)?.ok_or_else(|| protocol_error("the client closed inside the login"))?;
+    *sequence = seen.wrapping_add(1);
+    Ok(payload)
 }
 
 /// Twenty printable random bytes: the challenge a password is answered

@@ -23,8 +23,6 @@ mod login;
 
 /// What this far end says it is.
 pub const SERVER_VERSION: &str = "8.4.0-xmip";
-/// `SERVER_STATUS_AUTOCOMMIT`, the one status a session reports.
-const AUTOCOMMIT: u16 = 2;
 
 /// One literal a client inserted into one column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +72,8 @@ pub struct Session {
     columns: Vec<String>,
     rows: Vec<Vec<Option<String>>>,
     answering: Option<Answering>,
+    /// The status each answer says: `SERVER_STATUS_AUTOCOMMIT`, or none.
+    status: u16,
     /// Each payload as it is written, kept between them.
     payload: Vec<u8>,
     /// Each answer's packets on their way, kept between them.
@@ -128,6 +128,14 @@ impl Session {
         self
     }
 
+    /// A session that leaves each statement for the client to commit, as a
+    /// server or a user set to `autocommit=0` does.
+    #[must_use]
+    pub const fn without_autocommit(mut self) -> Self {
+        self.status = 0;
+        self
+    }
+
     /// Answer queries with `answering` first; what it declines falls to the
     /// table.
     #[must_use]
@@ -167,6 +175,7 @@ impl Session {
             Command::Query(sql) => {
                 let (answer, event) = self.answer(sql.into_owned());
                 let mut sequence = seen.wrapping_add(1);
+                let status = self.status;
                 self.out.clear();
                 let (out, payload) = (&mut self.out, &mut self.payload);
                 let mut packet = |write: &dyn Fn(&mut Vec<u8>)| {
@@ -175,9 +184,13 @@ impl Session {
                     frame_into(out, &mut sequence, payload);
                 };
                 match &answer {
-                    None => write_rows(&mut packet, &self.columns, &self.rows),
-                    Some(Answer::Rows { columns, rows }) => write_rows(&mut packet, columns, rows),
-                    Some(Answer::Complete(affected)) => packet(&|p| write_reply(p, &ok(*affected))),
+                    None => write_rows(&mut packet, &self.columns, &self.rows, status),
+                    Some(Answer::Rows { columns, rows }) => {
+                        write_rows(&mut packet, columns, rows, status);
+                    }
+                    Some(Answer::Complete(affected)) => {
+                        packet(&|p| write_reply(p, &ok(*affected, status)));
+                    }
                     Some(Answer::Error {
                         code,
                         state,
@@ -264,31 +277,32 @@ fn write_rows(
     packet: &mut impl FnMut(&dyn Fn(&mut Vec<u8>)),
     columns: &[String],
     rows: &[Vec<Option<String>>],
+    status: u16,
 ) {
     packet(&|p| write_column_count(p, columns.len()));
     for column in columns {
         packet(&|p| write_column(p, column));
     }
-    packet(&|p| write_reply(p, &eof()));
+    packet(&|p| write_reply(p, &eof(status)));
     for row in rows {
         packet(&|p| write_row(p, row));
     }
-    packet(&|p| write_reply(p, &eof()));
+    packet(&|p| write_reply(p, &eof(status)));
 }
 
-const fn ok(affected_rows: u64) -> Reply {
+const fn ok(affected_rows: u64, status: u16) -> Reply {
     Reply::Ok {
         affected_rows,
         last_insert_id: 0,
-        status: AUTOCOMMIT,
+        status,
         warnings: 0,
     }
 }
 
-const fn eof() -> Reply {
+const fn eof(status: u16) -> Reply {
     Reply::Eof {
         warnings: 0,
-        status: AUTOCOMMIT,
+        status,
     }
 }
 
@@ -390,6 +404,29 @@ mod tests {
             })
         );
         assert_eq!(events[2], Event::Executed("DELETE FROM inbox".into()));
+    }
+
+    #[test]
+    fn a_session_that_commits_nothing_itself_has_each_statement_committed() {
+        let (address, far) = far_end(|stream| {
+            let session = clear(stream).expect("the login should succeed");
+            let session = session.with_table(&["id"], &[&[Some("41")]]);
+            session
+                .without_autocommit()
+                .serve()
+                .expect("it should be served")
+        });
+        let speaking = Speaking("secret");
+        let mut client =
+            Client::connect(&address, &logon(&speaking), TIMEOUT).expect("it should log in");
+        let inserted = client.execute("INSERT INTO inbox (payload) VALUES (X'6869')");
+        assert_eq!(inserted.expect("one row should arrive"), 1);
+        client.query("SELECT id FROM inbox").expect("rows");
+        client.close().expect("the quit should be sent");
+        let events = far.join().expect("the thread should not panic");
+        let committed = Event::Executed("COMMIT".into());
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!((&events[1], &events[3]), (&committed, &committed));
     }
 
     #[test]
@@ -500,8 +537,9 @@ mod tests {
         assert!(far.message.contains("offers no plugin"), "{}", far.message);
     }
 
-    #[test]
-    fn a_guarded_login_is_upgraded_in_place_and_a_server_without_tls_is_refused() {
+    /// A far end's TLS on a certificate made for the test, and the settings
+    /// that trust it.
+    fn guarding() -> (Arc<tls::ServerConfig>, tls::ClientSettings) {
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("a certificate should be there");
         let served = tls::server_config(
@@ -512,6 +550,12 @@ mod tests {
         let served = Arc::new(served);
         let trust = tls::trusting(signed.cert.pem().as_bytes()).expect("the trust should be set");
         let guard = tls::ClientSettings::trusting(Arc::new(trust)).named("localhost");
+        (served, guard)
+    }
+
+    #[test]
+    fn a_guarded_login_is_upgraded_in_place_and_a_server_without_tls_is_refused() {
+        let (served, guard) = guarding();
         let (address, far) = far_end(move |stream| {
             let account = Account::offering(&[CLEAR]);
             let expecting = Expecting::new(&account).guarded(served);
@@ -548,5 +592,52 @@ mod tests {
             refused.message
         );
         drop(far);
+    }
+
+    /// A client's SSL request and the start of its TLS handshake reach the
+    /// far end in one piece, as a network that joins two writes has it: a
+    /// relay holds the first until it has the second.
+    #[test]
+    fn a_handshake_that_arrives_with_the_ssl_request_is_read_by_tls() {
+        let (served, guard) = guarding();
+        let (address, far) = far_end(move |stream| {
+            let account = Account::offering(&[CLEAR]);
+            let expecting = Expecting::new(&account).guarded(served);
+            Session::accept(stream, &expecting).map(|session| session.guarded())
+        });
+        let (relay, relaying) = far_end(move |near| {
+            let far = TcpStream::connect(&address).expect("the far end should be reached");
+            let copied = |from: &TcpStream, to: &TcpStream| {
+                let mut from = from.try_clone().expect("a clone should be made");
+                let mut to = to.try_clone().expect("a clone should be made");
+                std::thread::spawn(move || std::io::copy(&mut from, &mut to))
+            };
+            let answers = copied(&far, &near);
+            // The SSL request, a packet of 32 bytes after its header, and
+            // the first TLS record, its length in its header's last two
+            // bytes.
+            let mut joined = vec![0; 36 + 5];
+            (&near)
+                .read_exact(&mut joined)
+                .expect("the request and a record's header should arrive");
+            let length = usize::from(u16::from_be_bytes([joined[39], joined[40]]));
+            let record = joined.len();
+            joined.resize(record + length, 0);
+            (&near)
+                .read_exact(&mut joined[record..])
+                .expect("the record should arrive");
+            (&far).write_all(&joined).expect("both should be sent");
+            (answers, copied(&near, &far))
+        });
+        let speaking = Speaking("secret");
+        let guarded = Logon {
+            guard: Some(&guard),
+            ..logon(&speaking)
+        };
+        let client = Client::connect(&relay, &guarded, TIMEOUT);
+        let session = far.join().expect("the thread should not panic");
+        assert!(session.expect("the handshake should be read whole"));
+        assert!(client.expect("the login should succeed").guarded());
+        drop(relaying.join().expect("the thread should not panic"));
     }
 }
