@@ -120,11 +120,7 @@ impl Session {
     /// Answer any SELECT with these `columns` and `rows`.
     #[must_use]
     pub fn with_table(mut self, columns: &[&str], rows: &[&[Option<&str>]]) -> Self {
-        self.columns = columns.iter().map(ToString::to_string).collect();
-        self.rows = rows
-            .iter()
-            .map(|row| row.iter().map(|v| v.map(ToString::to_string)).collect())
-            .collect();
+        (self.columns, self.rows) = sql::table(columns, rows);
         self
     }
 
