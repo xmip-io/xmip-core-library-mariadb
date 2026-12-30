@@ -25,8 +25,8 @@ denied, a missing table, a syntax error are not.
 
 **A plugin is a mechanism, in its own module** (the owner, 2026-12-04: *Each
 authentication should be in its module aka repo*):
-`xmip-core-authenticate-mysql-native-password` and
-`xmip-core-authenticate-caching-sha2-password`, both ends of each. A transport
+`xmip-core-identity-mysql-native-password` and
+`xmip-core-identity-caching-sha2-password`, both ends of each. A transport
 adapts what its build links into the two seams; this library depends on no
 mechanism, and its tests drive the exchange with plugins of their own.
 

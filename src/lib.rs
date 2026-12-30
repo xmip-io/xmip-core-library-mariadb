@@ -25,8 +25,8 @@
 //! is this library's, and no plugin's answer is computed here. Each plugin
 //! is a mechanism in its own module (the owner, 2026-12-04: *Each
 //! authentication should be in its module aka repo*):
-//! `xmip-core-authenticate-mysql-native-password`, which every `MariaDB`
-//! server speaks, and `xmip-core-authenticate-caching-sha2-password`,
+//! `xmip-core-identity-mysql-native-password`, which every `MariaDB`
+//! server speaks, and `xmip-core-identity-caching-sha2-password`,
 //! MySQL's default. A transport adapts the presenters and the inward check
 //! its build links into these two seams; this library depends on neither.
 //! The tests drive the exchange with plugins of their own.
